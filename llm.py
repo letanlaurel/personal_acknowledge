@@ -12,8 +12,9 @@ import llama_index.core
 llama_index.core.set_global_handler("simple")
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
+import json
 from llama_index.core import (
     VectorStoreIndex, 
     SimpleDirectoryReader, 
@@ -23,9 +24,10 @@ from llama_index.core import (
 from llama_index.vector_stores.chroma import ChromaVectorStore
 from llama_index.llms.openai_like import OpenAILike
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
-from llama_index.core.postprocessor import LLMRerank
+from llama_index.core.postprocessor import LLMRerank, SimilarityPostprocessor
 from llama_index.core.indices.query.query_transform import HyDEQueryTransform
 from llama_index.core.query_engine import TransformQueryEngine
+from llama_index.core import PromptTemplate
 
 app = FastAPI(title="ChromaDB RAG Service")
 
@@ -105,18 +107,38 @@ async def query(request: QueryRequest):
         # 基础查询引擎
         base_query_engine = index_instance.as_query_engine(
             similarity_top_k=3,
+            node_postprocessors=[SimilarityPostprocessor(similarity_cutoff=0.1)],
+            streaming=True
         )
         
         # 引入 HyDE (假想文档嵌入算法) 解决对称性语义缺失
-        hyde = HyDEQueryTransform(include_original=True)
+        # 自定义 HyDE 提示词，死死限制它长篇大论，要求它只提供一两句核心关键词即可，极大加速本地推理速度
+        hyde_prompt_str = (
+            "只需写一句非常简短的陈述句来回答问题。要求：直击核心，拒绝任何多余的废话和目录。\n"
+            "问题: {context_str}\n"
+            "一句话回答: "
+        )
+        hyde_prompt = PromptTemplate(hyde_prompt_str)
+        hyde = HyDEQueryTransform(include_original=True, hyde_prompt=hyde_prompt)
         query_engine = TransformQueryEngine(base_query_engine, query_transform=hyde)
         
         response = query_engine.query(request.prompt)
         
-        return {
-            "answer": str(response),
-            "sources": [{"text": n.node.get_content()[:100], "score": n.score} for n in response.source_nodes]
-        }
+        def event_generator():
+            try:
+                # 获取并首先流式发送数据来源
+                sources = [{"text": n.node.get_content(), "score": n.score} for n in response.source_nodes]
+                yield f"data: {json.dumps({'type': 'sources', 'sources': sources})}\n\n"
+                
+                # 发送不断生成的 Markdown token chunk
+                for text_chunk in response.response_gen:
+                    yield f"data: {json.dumps({'type': 'chunk', 'text': text_chunk})}\n\n"
+                
+                yield "data: [DONE]\n\n"
+            except Exception as e:
+                yield f"data: {json.dumps({'type': 'error', 'detail': str(e)})}\n\n"
+
+        return StreamingResponse(event_generator(), media_type="text/event-stream")
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
